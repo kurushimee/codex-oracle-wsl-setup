@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PORT="${ORACLE_WSL_CHROME_PORT:-9222}"
+PROFILE="${ORACLE_BROWSER_PROFILE_DIR:-$HOME/.oracle/browser-profile}"
+CHROME="${ORACLE_CHROME_BIN:-/usr/bin/google-chrome}"
+XVFB_DISPLAY="${ORACLE_WSL_XVFB_DISPLAY:-:99}"
+LOG="$HOME/.oracle/chrome-wsl.log"
+XVFB_LOG="$HOME/.oracle/xvfb-wsl.log"
+
+mkdir -p "$PROFILE" "$HOME/.oracle"
+
+is_up() {
+  timeout 2 python3 - "$PORT" <<'PY' >/dev/null 2>&1
+import json, sys
+from urllib.request import urlopen
+
+port = int(sys.argv[1])
+with urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1) as r:
+    data = json.loads(r.read().decode("utf-8"))
+    assert "webSocketDebuggerUrl" in data
+PY
+}
+
+xvfb_up() {
+  timeout 2 xdpyinfo -display "$XVFB_DISPLAY" >/dev/null 2>&1
+}
+
+if is_up; then
+  exit 0
+fi
+
+if ! command -v Xvfb >/dev/null 2>&1; then
+  echo "Xvfb is not installed. Install it with: sudo apt install -y xvfb xauth dbus-x11 x11-utils" >&2
+  exit 1
+fi
+
+if ! command -v xdpyinfo >/dev/null 2>&1; then
+  echo "xdpyinfo is not installed. Install it with: sudo apt install -y x11-utils" >&2
+  exit 1
+fi
+
+if ! xvfb_up; then
+  setsid nohup Xvfb "$XVFB_DISPLAY" -screen 0 1440x1100x24 -ac >"$XVFB_LOG" 2>&1 < /dev/null &
+  XVFB_PID=$!
+
+  for _ in {1..50}; do
+    xvfb_up && break
+    if ! kill -0 "$XVFB_PID" 2>/dev/null; then
+      echo "[oracle-wsl] Xvfb exited early" >&2
+      tail -80 "$XVFB_LOG" >&2 || true
+      exit 1
+    fi
+    sleep 0.1
+  done
+fi
+
+if ! xvfb_up; then
+  echo "[oracle-wsl] Xvfb did not become ready on $XVFB_DISPLAY" >&2
+  tail -80 "$XVFB_LOG" >&2 || true
+  exit 1
+fi
+
+DISPLAY="$XVFB_DISPLAY" setsid nohup "$CHROME" \
+  --remote-debugging-port="$PORT" \
+  --remote-debugging-address=127.0.0.1 \
+  --user-data-dir="$PROFILE" \
+  --no-first-run \
+  --no-default-browser-check \
+  --disable-dev-shm-usage \
+  --disable-background-timer-throttling \
+  --disable-backgrounding-occluded-windows \
+  --disable-renderer-backgrounding \
+  --window-size=1440,1100 \
+  https://chatgpt.com/ >"$LOG" 2>&1 < /dev/null &
+
+CHROME_PID=$!
+
+for _ in {1..100}; do
+  is_up && exit 0
+
+  if ! kill -0 "$CHROME_PID" 2>/dev/null; then
+    echo "[oracle-wsl] Chrome exited before DevTools became ready" >&2
+    tail -120 "$LOG" >&2 || true
+    exit 1
+  fi
+
+  sleep 0.2
+done
+
+echo "[oracle-wsl] Chrome DevTools did not become reachable at 127.0.0.1:$PORT" >&2
+tail -120 "$LOG" >&2 || true
+exit 1

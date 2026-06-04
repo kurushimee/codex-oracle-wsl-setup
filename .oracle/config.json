@@ -1,0 +1,12 @@
+{
+  "engine": "browser",
+  "model": "gpt-5.5",
+  "browser": {
+    "modelStrategy": "ignore",
+    "thinkingTime": "extended",
+    "inputTimeoutMs": 120000,
+    "timeoutMs": 1200000,
+    "archiveConversations": "never",
+    "maxConcurrentTabs": 12
+  }
+}

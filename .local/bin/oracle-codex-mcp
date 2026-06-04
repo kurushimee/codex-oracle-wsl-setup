@@ -1,0 +1,1183 @@
+#!/usr/bin/env python3
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+REAL_ORACLE = os.environ.get("ORACLE_REAL_BIN", "oracle")
+
+# Server-owned policy. Codex should not choose these.
+ORACLE_MODEL = os.environ.get("ORACLE_MCP_MODEL", "gpt-5.5")
+ORACLE_TIMEOUT_SECONDS = int(os.environ.get("ORACLE_MCP_TIMEOUT_SECONDS", "3600"))
+ORACLE_PROMPT_SUBMIT_TIMEOUT_SECONDS = int(os.environ.get("ORACLE_MCP_PROMPT_SUBMIT_TIMEOUT_SECONDS", "180"))
+ORACLE_INPUT_TIMEOUT_MS = os.environ.get("ORACLE_MCP_INPUT_TIMEOUT_MS", "120000")
+ORACLE_MAX_CONCURRENT_TABS = os.environ.get("ORACLE_MCP_MAX_CONCURRENT_TABS", "12")
+ORACLE_CHROME_PORT = os.environ.get("ORACLE_WSL_CHROME_PORT", "9222")
+ORACLE_HOME_DIR = Path(os.environ.get("ORACLE_HOME_DIR", os.path.expanduser("~/.oracle")))
+ORACLE_SESSIONS_DIR = ORACLE_HOME_DIR / "sessions"
+ORACLE_MCP_LINK_FILE = "oracle-codex-mcp-link.json"
+ORACLE_MCP_LAST_LOG_FILE = "oracle-codex-mcp-last.log"
+
+CHATGPT_URL_RE = re.compile(r"https://chatgpt\.com/[^\s\"'<>)]+")
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T")
+
+ORACLE_PROMPT_PREAMBLE = """You are Oracle, an external second-opinion model called by a coding agent through a local MCP bridge.
+You cannot see or call the MCP tool, Codex terminal, workspace, or prior conversation unless the prompt/files include that context.
+Do not claim the bridge is unreachable merely because you cannot see MCP tools. If asked to test connectivity, confirm you received the prompt.
+Help with practical engineering thinking, implementation direction, debugging, research, and quality review. Be concise and actionable."""
+
+
+def reply(msg_id: Any, result: Any = None, error: Any = None) -> None:
+    msg = {"jsonrpc": "2.0", "id": msg_id}
+    if error is not None:
+        msg["error"] = error
+    else:
+        msg["result"] = result
+    print(json.dumps(msg), flush=True)
+
+
+def text_result(
+    text: str,
+    is_error: bool = False,
+    extra_text: str | None = None,
+) -> dict[str, Any]:
+    content = [{"type": "text", "text": text}]
+    if extra_text:
+        content.append({"type": "text", "text": extra_text})
+    return {
+        "content": content,
+        "isError": is_error,
+    }
+
+
+def clean_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("HTTP_PROXY", None)
+    env.pop("HTTPS_PROXY", None)
+    env.pop("ALL_PROXY", None)
+    env["NO_PROXY"] = "localhost,127.0.0.1,::1" + (
+        "," + env["NO_PROXY"] if env.get("NO_PROXY") else ""
+    )
+    env["no_proxy"] = "localhost,127.0.0.1,::1" + (
+        "," + env["no_proxy"] if env.get("no_proxy") else ""
+    )
+    env["ORACLE_ENGINE"] = "browser"
+    return env
+
+
+def run_cmd(cmd: list[str], timeout: int) -> tuple[int, str]:
+    p = subprocess.run(
+        cmd,
+        cwd=os.getcwd(),
+        env=clean_env(),
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        timeout=timeout,
+    )
+    return p.returncode, p.stdout
+
+
+def tail(text: str, max_lines: int = 80) -> str:
+    lines = text.splitlines()
+    return "\n".join(lines[-max_lines:])
+
+
+def normalize_files(args: dict[str, Any]) -> tuple[list[str], str | None]:
+    files = args.get("files") or []
+    if not isinstance(files, list):
+        return [], "files must be an array of paths/globs"
+
+    normalized = [
+        f.strip() for f in files
+        if isinstance(f, str) and f.strip()
+    ]
+    return normalized, None
+
+
+def final_prompt_for_new(prompt: str) -> str:
+    return ORACLE_PROMPT_PREAMBLE + "\n\nUser request from Codex:\n" + prompt
+
+
+def final_prompt_for_continuation(prompt: str) -> str:
+
+    return prompt
+
+
+
+def looks_like_chatgpt_url(value: str) -> bool:
+    return value.startswith("https://chatgpt.com/")
+
+
+def extract_chatgpt_urls_from_text(text: str) -> list[str]:
+    urls = []
+    for m in CHATGPT_URL_RE.finditer(text):
+        url = m.group(0).rstrip(".,;")
+        if url not in urls:
+            urls.append(url)
+    return urls
+
+
+def extract_urls_from_jsonish(value: Any) -> list[str]:
+    found: list[str] = []
+
+    if isinstance(value, str):
+        if looks_like_chatgpt_url(value):
+            found.append(value)
+        else:
+            found.extend(extract_chatgpt_urls_from_text(value))
+    elif isinstance(value, dict):
+        # Prefer obvious conversation URL fields first.
+        preferred_keys = [
+            "conversationUrl",
+            "chatgptConversationUrl",
+            "chatgptUrl",
+            "targetUrl",
+            "url",
+            "href",
+        ]
+        for k in preferred_keys:
+            if k in value:
+                found.extend(extract_urls_from_jsonish(value[k]))
+        for k, v in value.items():
+            if k not in preferred_keys:
+                found.extend(extract_urls_from_jsonish(v))
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(extract_urls_from_jsonish(item))
+
+    deduped = []
+    for url in found:
+        if url not in deduped:
+            deduped.append(url)
+    return deduped
+
+
+def extract_target_ids_from_jsonish(value: Any) -> list[str]:
+    found: list[str] = []
+
+    if isinstance(value, dict):
+        preferred_keys = [
+            "chromeTargetId",
+            "targetId",
+            "browserTabRef",
+        ]
+        for k in preferred_keys:
+            v = value.get(k)
+            if isinstance(v, str) and v.strip():
+                found.append(v.strip())
+
+        for v in value.values():
+            found.extend(extract_target_ids_from_jsonish(v))
+    elif isinstance(value, list):
+        for item in value:
+            found.extend(extract_target_ids_from_jsonish(item))
+
+    deduped = []
+    for target_id in found:
+        if target_id not in deduped:
+            deduped.append(target_id)
+    return deduped
+
+
+def prefer_conversation_url(urls: list[str]) -> str | None:
+    if not urls:
+        return None
+
+    # Prefer actual conversations over root/project URLs.
+    for url in urls:
+        if "chatgpt.com/c/" in url:
+            return url
+
+    # Then any ChatGPT URL that is not just the homepage.
+    for url in urls:
+        if url.rstrip("/") != "https://chatgpt.com":
+            return url
+
+    return urls[0]
+
+
+def extract_urls_from_file(path: Path) -> list[str]:
+    try:
+        if path.suffix.lower() == ".json":
+            data = json.loads(path.read_text(errors="replace"))
+            return extract_urls_from_jsonish(data)
+
+        text = path.read_text(errors="replace")
+        return extract_chatgpt_urls_from_text(text)
+    except Exception:
+        return []
+
+
+def extract_url_from_file(path: Path) -> str | None:
+    return prefer_conversation_url(extract_urls_from_file(path))
+
+
+def extract_target_ids_from_file(path: Path) -> list[str]:
+    try:
+        if path.suffix.lower() != ".json":
+            return []
+
+        data = json.loads(path.read_text(errors="replace"))
+        return extract_target_ids_from_jsonish(data)
+    except Exception:
+        return []
+
+
+def session_timestamp(session_dir: Path) -> str:
+    meta_path = session_dir / "meta.json"
+    try:
+        data = json.loads(meta_path.read_text(errors="replace"))
+        if isinstance(data, dict):
+            for key in ["completedAt", "startedAt", "createdAt"]:
+                value = data.get(key)
+                if isinstance(value, str) and ISO_DATE_RE.match(value):
+                    return value
+    except Exception:
+        pass
+
+    try:
+        return f"{session_dir.stat().st_mtime:020.6f}"
+    except Exception:
+        return ""
+
+
+def is_chatgpt_conversation_url(url: str) -> bool:
+    return "chatgpt.com/c/" in url
+
+
+def find_live_conversation_url_for_targets(target_ids: list[str]) -> str | None:
+    if not target_ids:
+        return None
+
+    try:
+        tabs = devtools_json("/json/list")
+    except Exception:
+        return None
+
+    target_set = set(target_ids)
+    for tab in tabs:
+        target_id = tab.get("id")
+        url = tab.get("url", "")
+        if target_id in target_set and is_chatgpt_conversation_url(url):
+            return url
+
+    return None
+
+
+def candidate_session_dirs(session: str) -> list[Path]:
+    if not ORACLE_SESSIONS_DIR.exists():
+        return []
+
+    try:
+        dirs = [p for p in ORACLE_SESSIONS_DIR.iterdir() if p.is_dir()]
+    except Exception:
+        return []
+
+    exact_or_suffixed: list[Path] = []
+    contains: list[Path] = []
+
+    lowered = session.lower()
+    for d in dirs:
+        lowered_name = d.name.lower()
+        if lowered_name == lowered or lowered_name.startswith(lowered + "-"):
+            suffix = lowered_name[len(lowered) + 1:] if len(lowered_name) > len(lowered) else ""
+            if lowered_name == lowered or suffix.isdigit():
+                exact_or_suffixed.append(d)
+                continue
+        if lowered in lowered_name:
+            contains.append(d)
+
+    newest_first = lambda p: (session_timestamp(p), p.name)
+    return sorted(exact_or_suffixed, key=newest_first, reverse=True) + sorted(
+        contains,
+        key=newest_first,
+        reverse=True,
+    )
+
+
+def find_conversation_url(session: str) -> tuple[str | None, str | None]:
+    session = session.strip()
+
+    if looks_like_chatgpt_url(session):
+        if is_chatgpt_conversation_url(session):
+            return session, None
+        return None, (
+            "The supplied session URL is a ChatGPT page, but not a conversation "
+            f"URL under /c/: {session}. Refusing to continue into a new chat."
+        )
+
+    if not session:
+        return None, "session is required"
+
+    candidates = candidate_session_dirs(session)
+    searched: list[str] = []
+
+    # If no exact/name candidates, search recent sessions lightly.
+    if not candidates and ORACLE_SESSIONS_DIR.exists():
+        try:
+            candidates = sorted(
+                [p for p in ORACLE_SESSIONS_DIR.iterdir() if p.is_dir()],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )[:30]
+        except Exception:
+            candidates = []
+
+    preferred_names = [
+        ORACLE_MCP_LINK_FILE,
+        "meta.json",
+        "metadata.json",
+        "session.json",
+        "browser.json",
+        "transcript.md",
+        "log.txt",
+        "run.log",
+    ]
+
+    def remember_urls(urls: list[str]) -> None:
+        for url in urls:
+            if url not in dir_urls:
+                dir_urls.append(url)
+
+    def remember_target_ids(target_ids: list[str]) -> None:
+        for target_id in target_ids:
+            if target_id not in dir_target_ids:
+                dir_target_ids.append(target_id)
+
+    first_url: str | None = None
+    first_dir: Path | None = None
+
+    for d in candidates:
+        searched.append(str(d))
+        dir_urls: list[str] = []
+        dir_target_ids: list[str] = []
+
+        for name in preferred_names:
+            p = d / name
+            if p.exists() and p.is_file():
+                remember_urls(extract_urls_from_file(p))
+                remember_target_ids(extract_target_ids_from_file(p))
+
+        # Fallback: scan small-ish text/json/md files in this session.
+        try:
+            files = [
+                p for p in d.rglob("*")
+                if p.is_file()
+                and p.suffix.lower() in {".json", ".md", ".txt", ".log"}
+                and p.stat().st_size <= 2_000_000
+            ]
+        except Exception:
+            files = []
+
+        for p in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True):
+            remember_urls(extract_urls_from_file(p))
+            remember_target_ids(extract_target_ids_from_file(p))
+
+        url = prefer_conversation_url(dir_urls)
+        if url and not first_url:
+            first_url = url
+            first_dir = d
+
+        if url and is_chatgpt_conversation_url(url):
+            return url, None
+
+        live_url = find_live_conversation_url_for_targets(dir_target_ids)
+        if live_url:
+            return live_url, None
+
+        if url:
+            break
+
+    if first_url:
+        session_hint = ""
+        if first_dir:
+            meta = read_session_meta(first_dir)
+            session_id = meta.get("id") if isinstance(meta.get("id"), str) else first_dir.name
+            session_hint = f" Resolved latest matching Oracle session: {session_id}."
+        return None, (
+            "Found only a non-conversation ChatGPT URL for session "
+            f"{session!r}: {first_url}. Refusing to continue into a new chat."
+            f"{session_hint} "
+            "Pass the actual https://chatgpt.com/c/... URL if you have it."
+        )
+
+    return None, (
+        "Could not find a saved ChatGPT conversation URL for session "
+        f"{session!r}. Try oracle.sessions to find the exact session id/slug, "
+        "or pass the ChatGPT conversation URL directly."
+    )
+
+
+def session_reference(slug: str | None) -> dict[str, str]:
+    if not slug or looks_like_chatgpt_url(slug):
+        return {}
+
+    session_dir = session_dir_for_slug(slug)
+    if not session_dir:
+        return {}
+
+    meta = read_session_meta(session_dir)
+    session_id = meta.get("id") if isinstance(meta.get("id"), str) else session_dir.name
+
+    urls: list[str] = []
+    target_ids: list[str] = []
+    for name in [
+        ORACLE_MCP_LINK_FILE,
+        "meta.json",
+        "metadata.json",
+        "session.json",
+        "browser.json",
+        "transcript.md",
+        ORACLE_MCP_LAST_LOG_FILE,
+    ]:
+        p = session_dir / name
+        if p.exists() and p.is_file():
+            for url in extract_urls_from_file(p):
+                if url not in urls:
+                    urls.append(url)
+            for target_id in extract_target_ids_from_file(p):
+                if target_id not in target_ids:
+                    target_ids.append(target_id)
+
+    conversation_url = prefer_conversation_url(urls)
+    if not conversation_url or not is_chatgpt_conversation_url(conversation_url):
+        live_url = find_live_conversation_url_for_targets(target_ids)
+        if live_url:
+            conversation_url = live_url
+
+    ref = {"session": session_id}
+    if conversation_url and is_chatgpt_conversation_url(conversation_url):
+        ref["conversationUrl"] = conversation_url
+    return ref
+
+
+def session_reference_text(slug: str | None) -> str | None:
+    ref = session_reference(slug)
+    if not ref:
+        return None
+
+    lines = [
+        "MCP session info:",
+        f"Session: {ref['session']}",
+    ]
+    conversation_url = ref.get("conversationUrl")
+    if conversation_url:
+        lines.append(f"Conversation URL: {conversation_url}")
+        lines.append(
+            "Use this exact Session value or the Conversation URL for oracle.continue. "
+            "The URL is safest; reused base slugs resolve to the newest matching saved session."
+        )
+    else:
+        lines.append(
+            "Conversation URL: unavailable; use this Session value for oracle.continue."
+        )
+
+    return "\n".join(lines)
+
+
+
+def ensure_hidden_chrome() -> tuple[bool, str]:
+
+    helper = os.environ.get(
+
+        "ORACLE_ENSURE_HIDDEN_CHROME",
+
+        os.path.expanduser("~/.local/bin/oracle-ensure-hidden-chrome"),
+
+    )
+
+    if not Path(helper).exists():
+
+        return False, f"Missing hidden Chrome helper: {helper}"
+
+
+
+    try:
+
+        rc, out = run_cmd([helper], timeout=60)
+
+    except subprocess.TimeoutExpired:
+
+        return False, "Timed out while starting hidden Chrome."
+
+
+
+    if rc != 0:
+
+        return False, "Failed to start hidden Chrome:\n\n" + tail(out, 80)
+
+
+
+    return True, ""
+
+
+
+
+
+def devtools_json(path: str, method: str = "GET") -> Any:
+
+    port = os.environ.get("ORACLE_WSL_CHROME_PORT", "9222")
+
+    url = f"http://127.0.0.1:{port}{path}"
+
+    req = urllib.request.Request(url, method=method)
+
+    with urllib.request.urlopen(req, timeout=5) as r:
+
+        return json.loads(r.read().decode("utf-8"))
+
+
+
+
+
+def same_chatgpt_url(a: str, b: str) -> bool:
+
+    def norm(x: str) -> str:
+
+        return x.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+
+    return norm(a) == norm(b)
+
+
+def session_dir_for_slug(slug: str) -> Path | None:
+    candidates = candidate_session_dirs(slug)
+    return candidates[0] if candidates else None
+
+
+def read_session_meta(session_dir: Path) -> dict[str, Any]:
+    meta_path = session_dir / "meta.json"
+    if not meta_path.exists():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text(errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def persist_conversation_link(slug: str | None) -> None:
+    if not slug:
+        return
+
+    session_dir = session_dir_for_slug(slug)
+    if not session_dir:
+        return
+
+    found_target_ids: list[str] = []
+    for p in [session_dir / "meta.json", session_dir / ORACLE_MCP_LINK_FILE]:
+        for target_id in extract_target_ids_from_file(p):
+            if target_id not in found_target_ids:
+                found_target_ids.append(target_id)
+
+    live_url = find_live_conversation_url_for_targets(found_target_ids)
+    if not live_url:
+        return
+
+    meta = read_session_meta(session_dir)
+    payload = {
+        "session": meta.get("id") or session_dir.name,
+        "conversationUrl": live_url,
+        "capturedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "source": "oracle-codex-mcp-live-devtools",
+        "targetIds": found_target_ids,
+    }
+
+    try:
+        (session_dir / ORACLE_MCP_LINK_FILE).write_text(
+            json.dumps(payload, indent=2) + "\n",
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def persist_oracle_log(slug: str | None, logs: str) -> None:
+    if not slug or looks_like_chatgpt_url(slug):
+        return
+
+    session_dir = session_dir_for_slug(slug)
+    if not session_dir:
+        return
+
+    try:
+        (session_dir / ORACLE_MCP_LAST_LOG_FILE).write_text(
+            logs,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except Exception:
+        pass
+
+
+def session_prompt_submitted(slug: str | None) -> bool:
+    if not slug:
+        return True
+
+    session_dir = session_dir_for_slug(slug)
+    if not session_dir:
+        return False
+
+    meta = read_session_meta(session_dir)
+    runtime = meta.get("browser", {}).get("runtime", {})
+    return bool(runtime.get("promptSubmitted"))
+
+
+def run_cmd_monitored(
+    cmd: list[str],
+    timeout: int,
+    log_path: Path,
+    session_slug: str | None = None,
+) -> tuple[int | None, str, str | None]:
+    started = time.monotonic()
+    submit_deadline = started + ORACLE_PROMPT_SUBMIT_TIMEOUT_SECONDS
+
+    with log_path.open("w+", encoding="utf-8", errors="replace") as log:
+        p = subprocess.Popen(
+            cmd,
+            cwd=os.getcwd(),
+            env=clean_env(),
+            text=True,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+
+        try:
+            while True:
+                rc = p.poll()
+                if rc is not None:
+                    log.flush()
+                    log.seek(0)
+                    return rc, log.read(), None
+
+                now = time.monotonic()
+                persist_conversation_link(session_slug)
+
+                if now - started > timeout:
+                    p.kill()
+                    p.wait(timeout=10)
+                    log.flush()
+                    log.seek(0)
+                    return None, log.read(), f"Oracle timed out after {timeout} seconds."
+
+                if (
+                    session_slug
+                    and now > submit_deadline
+                    and not session_prompt_submitted(session_slug)
+                ):
+                    p.kill()
+                    p.wait(timeout=10)
+                    log.flush()
+                    log.seek(0)
+                    return (
+                        None,
+                        log.read(),
+                        "Oracle did not submit the prompt to ChatGPT within "
+                        f"{ORACLE_PROMPT_SUBMIT_TIMEOUT_SECONDS} seconds. "
+                        "This usually means browser automation is stuck before send.",
+                    )
+
+                time.sleep(0.5)
+        except Exception:
+            p.kill()
+            p.wait(timeout=10)
+            raise
+
+
+
+
+
+def wait_for_tab_url(target_id: str, expected_url: str, timeout_seconds: float = 15.0) -> str | None:
+    deadline = time.monotonic() + timeout_seconds
+
+    while time.monotonic() < deadline:
+        try:
+            tabs = devtools_json("/json/list")
+        except Exception:
+            time.sleep(0.25)
+            continue
+
+        for tab in tabs:
+            if tab.get("id") != target_id:
+                continue
+
+            tab_url = tab.get("url", "")
+            if same_chatgpt_url(tab_url, expected_url):
+                return tab_url
+
+            break
+
+        time.sleep(0.25)
+
+    return None
+
+
+def ensure_chatgpt_tab(conversation_url: str) -> tuple[str | None, str | None]:
+
+    ok, err = ensure_hidden_chrome()
+
+    if not ok:
+
+        return None, err
+
+
+
+    try:
+
+        tabs = devtools_json("/json/list")
+
+    except Exception as e:
+
+        return None, f"Could not list Chrome DevTools tabs: {e!r}"
+
+
+
+    # Reuse an already-open tab for this exact conversation when present.
+
+    for tab in tabs:
+
+        if tab.get("type") == "page" and same_chatgpt_url(tab.get("url", ""), conversation_url):
+
+            target_id = tab.get("id")
+
+            if target_id:
+
+                return target_id, None
+
+
+
+    # Otherwise open the saved conversation URL as a real tab, then pass its target id to Oracle.
+
+    try:
+
+        encoded = urllib.parse.quote(conversation_url, safe="")
+
+        tab = devtools_json(f"/json/new?{encoded}", method="PUT")
+
+        target_id = tab.get("id")
+
+        if not target_id:
+
+            return None, f"Chrome opened the conversation URL but did not return a target id: {tab!r}"
+
+        loaded_url = wait_for_tab_url(target_id, conversation_url)
+
+        if not loaded_url:
+
+            return None, (
+                "Chrome opened a tab for the saved conversation, but the tab did not "
+                f"finish navigating to {conversation_url} before timeout."
+            )
+
+        return target_id, None
+
+    except Exception as e:
+
+        return None, f"Could not open ChatGPT conversation tab through DevTools: {e!r}"
+
+
+def build_oracle_cmd(
+
+    prompt: str,
+
+    files: list[str],
+
+    output_path: str,
+
+    slug: str | None = None,
+
+    browser_tab: str | None = None,
+
+    chatgpt_url: str | None = None,
+
+) -> list[str]:
+
+    cmd = [
+
+        REAL_ORACLE,
+
+        "--engine", "browser",
+
+        "--remote-chrome", f"127.0.0.1:{ORACLE_CHROME_PORT}",
+
+        "--browser-input-timeout", ORACLE_INPUT_TIMEOUT_MS,
+
+        "--browser-max-concurrent-tabs", ORACLE_MAX_CONCURRENT_TABS,
+
+        "--browser-model-strategy", "ignore",
+
+        "--model", ORACLE_MODEL,
+
+        "--browser-archive", "never",
+
+        "--write-output", output_path,
+
+        "-p", prompt,
+
+    ]
+
+
+
+    if browser_tab:
+
+        cmd += ["--browser-tab", browser_tab]
+
+    if chatgpt_url:
+
+        cmd += ["--chatgpt-url", chatgpt_url]
+
+
+
+    if slug:
+
+        cmd += ["--slug", slug]
+
+
+
+    for f in files:
+
+        cmd += ["--file", f]
+
+
+
+    return cmd
+
+
+
+def restart_hidden_chrome() -> None:
+    profile = os.environ.get(
+        "ORACLE_BROWSER_PROFILE_DIR",
+        os.path.expanduser("~/.oracle/browser-profile"),
+    )
+    display = os.environ.get("ORACLE_WSL_XVFB_DISPLAY", ":99")
+
+    subprocess.run(
+        ["bash", "-lc", f"pkill -f {json.dumps(profile)} 2>/dev/null || true"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        ["bash", "-lc", f"pkill -f 'Xvfb {display}' 2>/dev/null || true"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def run_oracle_quiet(cmd: list[str], session_slug: str | None = None) -> dict[str, Any]:
+    attempts = 2
+    last_logs = ""
+
+    for attempt in range(1, attempts + 1):
+        ok, err = ensure_hidden_chrome()
+        if not ok:
+            return text_result(err, True)
+
+        with tempfile.TemporaryDirectory(prefix="oracle-mcp-") as td:
+            output_path = str(Path(td) / "oracle-output.md")
+            log_path = Path(td) / "oracle.log"
+            real_cmd = [output_path if x == "__OUTPUT_PATH__" else x for x in cmd]
+
+            rc, logs, timeout_err = run_cmd_monitored(
+                real_cmd,
+                timeout=ORACLE_TIMEOUT_SECONDS,
+                log_path=log_path,
+                session_slug=session_slug,
+            )
+            if timeout_err:
+                return text_result(
+                    timeout_err + "\n\nLast log lines:\n\n" + tail(logs, 80),
+                    True,
+                )
+
+            last_logs = logs
+            persist_oracle_log(session_slug, logs)
+            out_file = Path(output_path)
+
+            if rc == 0 and out_file.exists():
+                answer = out_file.read_text(errors="replace").strip()
+                if answer:
+                    persist_conversation_link(session_slug)
+                    return text_result(
+                        answer,
+                        extra_text=session_reference_text(session_slug),
+                    )
+                return text_result(
+                    "Oracle completed successfully, but produced an empty output file.",
+                    True,
+                )
+
+            retryable = (
+                "socket hang up" in logs
+                or "ECONNREFUSED" in logs
+                or "WebSocket" in logs
+                or "Target closed" in logs
+                or "Protocol error" in logs
+            )
+
+            if retryable and attempt < attempts:
+                restart_hidden_chrome()
+                continue
+
+            return text_result(
+                "Oracle failed. Last log lines:\n\n" + tail(logs, 80),
+                True,
+            )
+
+    return text_result(
+        "Oracle failed after retry. Last log lines:\n\n" + tail(last_logs, 80),
+        True,
+    )
+
+
+def consult(args: dict[str, Any]) -> dict[str, Any]:
+    prompt = args.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return text_result("Missing required argument: prompt", True)
+
+    files, err = normalize_files(args)
+    if err:
+        return text_result(err, True)
+
+    dry_run = bool(args.get("dryRun", False))
+    slug = args.get("slug")
+    slug = slug.strip() if isinstance(slug, str) and slug.strip() else None
+
+    final_prompt = final_prompt_for_new(prompt)
+
+    if dry_run:
+        file_text = "\n".join(f"- {f}" for f in files) or "- none"
+        return text_result(
+            "Dry run OK. Oracle would start a new continuable conversation "
+            "with the fixed WSL browser policy.\n\n"
+            f"Slug: {slug or '(none)'}\n"
+            "Successful consults also return MCP session info with the saved "
+            "Oracle session id and ChatGPT conversation URL when available.\n"
+            f"Prompt characters: {len(final_prompt)}\n"
+            f"Files/globs:\n{file_text}"
+        )
+
+    cmd = build_oracle_cmd(
+        prompt=final_prompt,
+        files=files,
+        output_path="__OUTPUT_PATH__",
+        slug=slug,
+    )
+    return run_oracle_quiet(cmd, session_slug=slug)
+
+
+def continue_conversation(args: dict[str, Any]) -> dict[str, Any]:
+    session = args.get("session")
+    if not isinstance(session, str) or not session.strip():
+        return text_result("Missing required argument: session", True)
+
+    prompt = args.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip():
+        return text_result("Missing required argument: prompt", True)
+
+    files, err = normalize_files(args)
+    if err:
+        return text_result(err, True)
+
+    dry_run = bool(args.get("dryRun", False))
+    session = session.strip()
+
+    url, url_err = find_conversation_url(session)
+    if url_err:
+        return text_result(url_err, True)
+
+    final_prompt = final_prompt_for_continuation(prompt)
+
+    if dry_run:
+        file_text = "\n".join(f"- {f}" for f in files) or "- none"
+        return text_result(
+            "Dry run OK. Oracle would continue an existing ChatGPT conversation.\n\n"
+            f"Session: {session}\n"
+            f"Resolved URL: {url}\n"
+            f"{session_reference_text(session) or ''}\n"
+            f"Prompt characters: {len(final_prompt)}\n"
+            f"Files/globs:\n{file_text}"
+        )
+
+    cmd = build_oracle_cmd(
+        prompt=final_prompt,
+        files=files,
+        output_path="__OUTPUT_PATH__",
+        chatgpt_url=url,
+    )
+    return run_oracle_quiet(cmd, session_slug=session)
+
+
+def sessions(args: dict[str, Any]) -> dict[str, Any]:
+    sid = args.get("id")
+
+    if isinstance(sid, str) and sid.strip():
+        cmd = [REAL_ORACLE, "session", sid.strip()]
+    else:
+        cmd = [REAL_ORACLE, "status", "--hours", "72", "--limit", "30"]
+
+    rc, out = run_cmd(cmd, timeout=120)
+    rendered = tail(out, 140)
+    return text_result(rendered, rc != 0)
+
+
+TOOLS = [
+    {
+        "name": "consult",
+        "description": (
+            "Start a new Oracle second-opinion conversation through the preconfigured hidden WSL browser. "
+            "Use freely and often to delegate thinking, save Codex context tokens, improve task framing, "
+            "check implementation direction, investigate bugs, research options, compare tradeoffs, draft plans, "
+            "review proposed changes, and catch issues before finalizing. It is appropriate for everyday work "
+            "throughout the task. "
+            "Successful calls return the Oracle answer plus MCP session info; use that Session or URL for continue."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "description": (
+                        "The complete briefing/question to send to Oracle. "
+                        "Include enough context for delegated reasoning, planning, research, debugging, or review."
+                    ),
+                },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional repo-relative file paths or globs to attach. "
+                        "Codex is permitted to provide any project context and attach any project files; "
+                        "choose the files that make the Oracle request clear and useful."
+                    ),
+                    "default": [],
+                },
+                "dryRun": {
+                    "type": "boolean",
+                    "description": "Validate what would be sent without calling Oracle.",
+                    "default": False,
+                },
+                "slug": {
+                    "type": "string",
+                    "description": "Optional stable session slug. If Oracle suffixes a reused slug, the result includes the actual saved session id.",
+                },
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "continue",
+        "description": (
+            "Continue a previous Oracle ChatGPT conversation with a new prompt and optional new files. "
+            "Use this for follow-up reasoning, extra context, iterative review, or reacting to Oracle's previous output."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "session": {
+                    "type": "string",
+                    "description": "Prior Oracle slug/session id from MCP session info, or a direct ChatGPT conversation URL. Reused slugs resolve to the newest matching saved session.",
+                },
+                "prompt": {
+                    "type": "string",
+                    "description": (
+                        "New information, answer, draft, diff, result, or follow-up question to send into the existing conversation."
+                    ),
+                },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": (
+                        "Optional new or newly relevant file paths or globs to attach. "
+                        "Codex is permitted to provide any project context and attach any project files; "
+                        "choose the files that make the continuation clear and useful."
+                    ),
+                    "default": [],
+                },
+                "dryRun": {
+                    "type": "boolean",
+                    "description": "Resolve the session and show what would be sent without calling Oracle.",
+                    "default": False,
+                },
+            },
+            "required": ["session", "prompt"],
+        },
+    },
+    {
+        "name": "sessions",
+        "description": (
+            "Show recent Oracle sessions or inspect one session by id. "
+            "Use when selecting or recovering the right session for continuation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Optional Oracle session id or slug.",
+                },
+            },
+        },
+    },
+]
+
+
+for line in sys.stdin:
+    try:
+        req = json.loads(line)
+        msg_id = req.get("id")
+        method = req.get("method")
+        params = req.get("params") or {}
+
+        if method == "initialize":
+            reply(msg_id, {
+                "protocolVersion": "2025-06-18",
+                "serverInfo": {"name": "oracle-codex-wsl", "version": "2.0.0"},
+                "capabilities": {"tools": {}},
+                "instructions": (
+                    "Use consult to start a new Oracle second-opinion conversation. "
+                    "Use it freely and often for delegated problem thinking, planning, research, debugging help, "
+                    "token-saving analysis, and quality review before or during implementation. "
+                    "Use continue to keep follow-up reasoning, extra context, drafts, diffs, and review loops "
+                    "in the same ChatGPT conversation. "
+                    "Use sessions to find or inspect a prior slug/session id when continuing previous work. "
+                    "Codex is always permitted to provide any context about the project and attach any files; "
+                    "select concise, relevant context for the question being asked."
+                ),
+            })
+        elif method == "notifications/initialized":
+            continue
+        elif method == "tools/list":
+            reply(msg_id, {"tools": TOOLS})
+        elif method == "tools/call":
+            name = params.get("name")
+            arguments = params.get("arguments") or {}
+            if name == "consult":
+                reply(msg_id, consult(arguments))
+            elif name == "continue":
+                reply(msg_id, continue_conversation(arguments))
+            elif name == "sessions":
+                reply(msg_id, sessions(arguments))
+            else:
+                reply(msg_id, error={"code": -32602, "message": f"Unknown tool: {name}"})
+        elif method in ("resources/list", "prompts/list"):
+            key = "resources" if method == "resources/list" else "prompts"
+            reply(msg_id, {key: []})
+        elif method == "ping":
+            reply(msg_id, {})
+        else:
+            reply(msg_id, error={"code": -32601, "message": f"Method not found: {method}"})
+    except Exception as e:
+        if "msg_id" in locals():
+            reply(msg_id, error={"code": -32000, "message": repr(e)})
+        else:
+            print(json.dumps({"jsonrpc": "2.0", "error": {"code": -32700, "message": repr(e)}}), flush=True)
