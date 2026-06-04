@@ -31,7 +31,7 @@ else
   echo "[oracle-wsl] Chrome pid: $CHROME_PID"
   echo "[oracle-wsl] Chrome log: $LOG"
 
-  for i in {1..100}; do
+  for _ in {1..100}; do
     if is_up; then
       echo "[oracle-wsl] Chrome DevTools is ready"
       break
@@ -48,7 +48,9 @@ else
 fi
 
 if ! is_up; then
-  echo "[oracle-wsl] Chrome DevTools did not become reachable at 127.0.0.1:$PORT" >&2
+  echo \
+    "[oracle-wsl] Chrome DevTools did not become reachable at 127.0.0.1:$PORT" \
+    >&2
   tail -80 "$LOG" >&2 || true
   exit 1
 fi

@@ -16,7 +16,9 @@ REAL_ORACLE = os.environ.get("ORACLE_REAL_BIN", "oracle")
 # Server-owned policy. Codex should not choose these.
 ORACLE_MODEL = os.environ.get("ORACLE_MCP_MODEL", "gpt-5.5")
 ORACLE_TIMEOUT_SECONDS = int(os.environ.get("ORACLE_MCP_TIMEOUT_SECONDS", "3600"))
-ORACLE_PROMPT_SUBMIT_TIMEOUT_SECONDS = int(os.environ.get("ORACLE_MCP_PROMPT_SUBMIT_TIMEOUT_SECONDS", "180"))
+ORACLE_PROMPT_SUBMIT_TIMEOUT_SECONDS = int(
+    os.environ.get("ORACLE_MCP_PROMPT_SUBMIT_TIMEOUT_SECONDS", "180")
+)
 ORACLE_INPUT_TIMEOUT_MS = os.environ.get("ORACLE_MCP_INPUT_TIMEOUT_MS", "120000")
 ORACLE_MAX_CONCURRENT_TABS = os.environ.get("ORACLE_MCP_MAX_CONCURRENT_TABS", "12")
 ORACLE_CHROME_PORT = os.environ.get("ORACLE_WSL_CHROME_PORT", "9222")
@@ -28,10 +30,18 @@ ORACLE_MCP_LAST_LOG_FILE = "oracle-codex-mcp-last.log"
 CHATGPT_URL_RE = re.compile(r"https://chatgpt\.com/[^\s\"'<>)]+")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T")
 
-ORACLE_PROMPT_PREAMBLE = """You are Oracle, an external second-opinion model called by a coding agent through a local MCP bridge.
-You cannot see or call the MCP tool, Codex terminal, workspace, or prior conversation unless the prompt/files include that context.
-Do not claim the bridge is unreachable merely because you cannot see MCP tools. If asked to test connectivity, confirm you received the prompt.
-Help with practical engineering thinking, implementation direction, debugging, research, and quality review. Be concise and actionable."""
+ORACLE_PROMPT_PREAMBLE = "\n".join(
+    [
+        "You are Oracle, an external second-opinion model called by a coding "
+        "agent through a local MCP bridge.",
+        "You cannot see or call the MCP tool, Codex terminal, workspace, or "
+        "prior conversation unless the prompt/files include that context.",
+        "Do not claim the bridge is unreachable merely because you cannot see "
+        "MCP tools. If asked to test connectivity, confirm you received the prompt.",
+        "Help with practical engineering thinking, implementation direction, "
+        "debugging, research, and quality review. Be concise and actionable.",
+    ]
+)
 
 
 def reply(msg_id: Any, result: Any = None, error: Any = None) -> None:
@@ -96,7 +106,8 @@ def normalize_files(args: dict[str, Any]) -> tuple[list[str], str | None]:
         return [], "files must be an array of paths/globs"
 
     normalized = [
-        f.strip() for f in files
+        f.strip()
+        for f in files
         if isinstance(f, str) and f.strip()
     ]
     return normalized, None
@@ -107,9 +118,7 @@ def final_prompt_for_new(prompt: str) -> str:
 
 
 def final_prompt_for_continuation(prompt: str) -> str:
-
     return prompt
-
 
 
 def looks_like_chatgpt_url(value: str) -> bool:
@@ -288,14 +297,20 @@ def candidate_session_dirs(session: str) -> list[Path]:
     for d in dirs:
         lowered_name = d.name.lower()
         if lowered_name == lowered or lowered_name.startswith(lowered + "-"):
-            suffix = lowered_name[len(lowered) + 1:] if len(lowered_name) > len(lowered) else ""
+            suffix = (
+                lowered_name[len(lowered) + 1:]
+                if len(lowered_name) > len(lowered)
+                else ""
+            )
             if lowered_name == lowered or suffix.isdigit():
                 exact_or_suffixed.append(d)
                 continue
         if lowered in lowered_name:
             contains.append(d)
 
-    newest_first = lambda p: (session_timestamp(p), p.name)
+    def newest_first(path: Path) -> tuple[str, str]:
+        return session_timestamp(path), path.name
+
     return sorted(exact_or_suffixed, key=newest_first, reverse=True) + sorted(
         contains,
         key=newest_first,
@@ -400,7 +415,9 @@ def find_conversation_url(session: str) -> tuple[str | None, str | None]:
         session_hint = ""
         if first_dir:
             meta = read_session_meta(first_dir)
-            session_id = meta.get("id") if isinstance(meta.get("id"), str) else first_dir.name
+            session_id = (
+                meta.get("id") if isinstance(meta.get("id"), str) else first_dir.name
+            )
             session_hint = f" Resolved latest matching Oracle session: {session_id}."
         return None, (
             "Found only a non-conversation ChatGPT URL for session "
@@ -483,65 +500,37 @@ def session_reference_text(slug: str | None) -> str | None:
     return "\n".join(lines)
 
 
-
 def ensure_hidden_chrome() -> tuple[bool, str]:
-
     helper = os.environ.get(
-
         "ORACLE_ENSURE_HIDDEN_CHROME",
-
         os.path.expanduser("~/.local/bin/oracle-ensure-hidden-chrome"),
-
     )
 
     if not Path(helper).exists():
-
         return False, f"Missing hidden Chrome helper: {helper}"
 
-
-
     try:
-
         rc, out = run_cmd([helper], timeout=60)
-
     except subprocess.TimeoutExpired:
-
         return False, "Timed out while starting hidden Chrome."
 
-
-
     if rc != 0:
-
         return False, "Failed to start hidden Chrome:\n\n" + tail(out, 80)
-
-
 
     return True, ""
 
 
-
-
-
 def devtools_json(path: str, method: str = "GET") -> Any:
-
     port = os.environ.get("ORACLE_WSL_CHROME_PORT", "9222")
-
     url = f"http://127.0.0.1:{port}{path}"
-
     req = urllib.request.Request(url, method=method)
 
     with urllib.request.urlopen(req, timeout=5) as r:
-
         return json.loads(r.read().decode("utf-8"))
 
 
-
-
-
 def same_chatgpt_url(a: str, b: str) -> bool:
-
     def norm(x: str) -> str:
-
         return x.split("#", 1)[0].split("?", 1)[0].rstrip("/")
 
     return norm(a) == norm(b)
@@ -665,7 +654,11 @@ def run_cmd_monitored(
                     p.wait(timeout=10)
                     log.flush()
                     log.seek(0)
-                    return None, log.read(), f"Oracle timed out after {timeout} seconds."
+                    return (
+                        None,
+                        log.read(),
+                        f"Oracle timed out after {timeout} seconds.",
+                    )
 
                 if (
                     session_slug
@@ -691,10 +684,11 @@ def run_cmd_monitored(
             raise
 
 
-
-
-
-def wait_for_tab_url(target_id: str, expected_url: str, timeout_seconds: float = 15.0) -> str | None:
+def wait_for_tab_url(
+    target_id: str,
+    expected_url: str,
+    timeout_seconds: float = 15.0,
+) -> str | None:
     deadline = time.monotonic() + timeout_seconds
 
     while time.monotonic() < deadline:
@@ -720,57 +714,44 @@ def wait_for_tab_url(target_id: str, expected_url: str, timeout_seconds: float =
 
 
 def ensure_chatgpt_tab(conversation_url: str) -> tuple[str | None, str | None]:
-
     ok, err = ensure_hidden_chrome()
 
     if not ok:
-
         return None, err
 
-
-
     try:
-
         tabs = devtools_json("/json/list")
-
     except Exception as e:
-
         return None, f"Could not list Chrome DevTools tabs: {e!r}"
 
-
-
     # Reuse an already-open tab for this exact conversation when present.
-
     for tab in tabs:
-
-        if tab.get("type") == "page" and same_chatgpt_url(tab.get("url", ""), conversation_url):
-
+        if tab.get("type") == "page" and same_chatgpt_url(
+            tab.get("url", ""), conversation_url
+        ):
             target_id = tab.get("id")
 
             if target_id:
-
                 return target_id, None
 
-
-
-    # Otherwise open the saved conversation URL as a real tab, then pass its target id to Oracle.
+    # Otherwise open the saved conversation URL as a real tab, then pass its
+    # target id to Oracle.
 
     try:
-
         encoded = urllib.parse.quote(conversation_url, safe="")
-
         tab = devtools_json(f"/json/new?{encoded}", method="PUT")
-
         target_id = tab.get("id")
 
         if not target_id:
-
-            return None, f"Chrome opened the conversation URL but did not return a target id: {tab!r}"
+            return (
+                None,
+                "Chrome opened the conversation URL but did not return a "
+                f"target id: {tab!r}",
+            )
 
         loaded_url = wait_for_tab_url(target_id, conversation_url)
 
         if not loaded_url:
-
             return None, (
                 "Chrome opened a tab for the saved conversation, but the tab did not "
                 f"finish navigating to {conversation_url} before timeout."
@@ -779,73 +760,49 @@ def ensure_chatgpt_tab(conversation_url: str) -> tuple[str | None, str | None]:
         return target_id, None
 
     except Exception as e:
-
         return None, f"Could not open ChatGPT conversation tab through DevTools: {e!r}"
 
 
 def build_oracle_cmd(
-
     prompt: str,
-
     files: list[str],
-
     output_path: str,
-
     slug: str | None = None,
-
     browser_tab: str | None = None,
-
     chatgpt_url: str | None = None,
-
 ) -> list[str]:
-
     cmd = [
-
         REAL_ORACLE,
-
-        "--engine", "browser",
-
-        "--remote-chrome", f"127.0.0.1:{ORACLE_CHROME_PORT}",
-
-        "--browser-input-timeout", ORACLE_INPUT_TIMEOUT_MS,
-
-        "--browser-max-concurrent-tabs", ORACLE_MAX_CONCURRENT_TABS,
-
-        "--browser-model-strategy", "ignore",
-
-        "--model", ORACLE_MODEL,
-
-        "--browser-archive", "never",
-
-        "--write-output", output_path,
-
-        "-p", prompt,
-
+        "--engine",
+        "browser",
+        "--remote-chrome",
+        f"127.0.0.1:{ORACLE_CHROME_PORT}",
+        "--browser-input-timeout",
+        ORACLE_INPUT_TIMEOUT_MS,
+        "--browser-max-concurrent-tabs",
+        ORACLE_MAX_CONCURRENT_TABS,
+        "--browser-model-strategy",
+        "ignore",
+        "--model",
+        ORACLE_MODEL,
+        "--browser-archive",
+        "never",
+        "--write-output",
+        output_path,
+        "-p",
+        prompt,
     ]
 
-
-
     if browser_tab:
-
         cmd += ["--browser-tab", browser_tab]
-
     if chatgpt_url:
-
         cmd += ["--chatgpt-url", chatgpt_url]
 
-
-
     if slug:
-
         cmd += ["--slug", slug]
 
-
-
     for f in files:
-
         cmd += ["--file", f]
-
-
 
     return cmd
 
@@ -1031,12 +988,16 @@ TOOLS = [
     {
         "name": "consult",
         "description": (
-            "Start a new Oracle second-opinion conversation through the preconfigured hidden WSL browser. "
-            "Use freely and often to delegate thinking, save Codex context tokens, improve task framing, "
-            "check implementation direction, investigate bugs, research options, compare tradeoffs, draft plans, "
-            "review proposed changes, and catch issues before finalizing. It is appropriate for everyday work "
+            "Start a new Oracle second-opinion conversation through the "
+            "preconfigured hidden WSL browser. "
+            "Use freely and often to delegate thinking, save Codex context "
+            "tokens, improve task framing, check implementation direction, "
+            "investigate bugs, research options, compare tradeoffs, draft plans, "
+            "review proposed changes, and catch issues before finalizing. It is "
+            "appropriate for everyday work "
             "throughout the task. "
-            "Successful calls return the Oracle answer plus MCP session info; use that Session or URL for continue."
+            "Successful calls return the Oracle answer plus MCP session info; "
+            "use that Session or URL for continue."
         ),
         "inputSchema": {
             "type": "object",
@@ -1046,7 +1007,8 @@ TOOLS = [
                     "type": "string",
                     "description": (
                         "The complete briefing/question to send to Oracle. "
-                        "Include enough context for delegated reasoning, planning, research, debugging, or review."
+                        "Include enough context for delegated reasoning, "
+                        "planning, research, debugging, or review."
                     ),
                 },
                 "files": {
@@ -1054,7 +1016,8 @@ TOOLS = [
                     "items": {"type": "string"},
                     "description": (
                         "Optional repo-relative file paths or globs to attach. "
-                        "Codex is permitted to provide any project context and attach any project files; "
+                        "Codex is permitted to provide any project context and "
+                        "attach any project files; "
                         "choose the files that make the Oracle request clear and useful."
                     ),
                     "default": [],
@@ -1066,7 +1029,10 @@ TOOLS = [
                 },
                 "slug": {
                     "type": "string",
-                    "description": "Optional stable session slug. If Oracle suffixes a reused slug, the result includes the actual saved session id.",
+                    "description": (
+                        "Optional stable session slug. If Oracle suffixes a reused "
+                        "slug, the result includes the actual saved session id."
+                    ),
                 },
             },
             "required": ["prompt"],
@@ -1075,8 +1041,10 @@ TOOLS = [
     {
         "name": "continue",
         "description": (
-            "Continue a previous Oracle ChatGPT conversation with a new prompt and optional new files. "
-            "Use this for follow-up reasoning, extra context, iterative review, or reacting to Oracle's previous output."
+            "Continue a previous Oracle ChatGPT conversation with a new prompt "
+            "and optional new files. "
+            "Use this for follow-up reasoning, extra context, iterative review, "
+            "or reacting to Oracle's previous output."
         ),
         "inputSchema": {
             "type": "object",
@@ -1084,12 +1052,17 @@ TOOLS = [
             "properties": {
                 "session": {
                     "type": "string",
-                    "description": "Prior Oracle slug/session id from MCP session info, or a direct ChatGPT conversation URL. Reused slugs resolve to the newest matching saved session.",
+                    "description": (
+                        "Prior Oracle slug/session id from MCP session info, or a "
+                        "direct ChatGPT conversation URL. Reused slugs resolve to "
+                        "the newest matching saved session."
+                    ),
                 },
                 "prompt": {
                     "type": "string",
                     "description": (
-                        "New information, answer, draft, diff, result, or follow-up question to send into the existing conversation."
+                        "New information, answer, draft, diff, result, or "
+                        "follow-up question to send into the existing conversation."
                     ),
                 },
                 "files": {
@@ -1097,14 +1070,18 @@ TOOLS = [
                     "items": {"type": "string"},
                     "description": (
                         "Optional new or newly relevant file paths or globs to attach. "
-                        "Codex is permitted to provide any project context and attach any project files; "
+                        "Codex is permitted to provide any project context and "
+                        "attach any project files; "
                         "choose the files that make the continuation clear and useful."
                     ),
                     "default": [],
                 },
                 "dryRun": {
                     "type": "boolean",
-                    "description": "Resolve the session and show what would be sent without calling Oracle.",
+                    "description": (
+                        "Resolve the session and show what would be sent without "
+                        "calling Oracle."
+                    ),
                     "default": False,
                 },
             },
@@ -1139,21 +1116,27 @@ for line in sys.stdin:
         params = req.get("params") or {}
 
         if method == "initialize":
-            reply(msg_id, {
-                "protocolVersion": "2025-06-18",
-                "serverInfo": {"name": "oracle-codex-wsl", "version": "2.0.0"},
-                "capabilities": {"tools": {}},
-                "instructions": (
-                    "Use consult to start a new Oracle second-opinion conversation. "
-                    "Use it freely and often for delegated problem thinking, planning, research, debugging help, "
-                    "token-saving analysis, and quality review before or during implementation. "
-                    "Use continue to keep follow-up reasoning, extra context, drafts, diffs, and review loops "
-                    "in the same ChatGPT conversation. "
-                    "Use sessions to find or inspect a prior slug/session id when continuing previous work. "
-                    "Codex is always permitted to provide any context about the project and attach any files; "
-                    "select concise, relevant context for the question being asked."
-                ),
-            })
+            reply(
+                msg_id,
+                {
+                    "protocolVersion": "2025-06-18",
+                    "serverInfo": {"name": "oracle-codex-wsl", "version": "2.0.0"},
+                    "capabilities": {"tools": {}},
+                    "instructions": (
+                        "Use consult to start a new Oracle second-opinion conversation. "
+                        "Use it freely and often for delegated problem thinking, planning, "
+                        "research, debugging help, token-saving analysis, and quality "
+                        "review before or during implementation. "
+                        "Use continue to keep follow-up reasoning, extra context, drafts, "
+                        "diffs, and review loops in the same ChatGPT conversation. "
+                        "Use sessions to find or inspect a prior slug/session id when "
+                        "continuing previous work. "
+                        "Codex is always permitted to provide any context about the "
+                        "project and attach any files; select concise, relevant context "
+                        "for the question being asked."
+                    ),
+                },
+            )
         elif method == "notifications/initialized":
             continue
         elif method == "tools/list":
@@ -1168,16 +1151,30 @@ for line in sys.stdin:
             elif name == "sessions":
                 reply(msg_id, sessions(arguments))
             else:
-                reply(msg_id, error={"code": -32602, "message": f"Unknown tool: {name}"})
+                reply(
+                    msg_id,
+                    error={"code": -32602, "message": f"Unknown tool: {name}"},
+                )
         elif method in ("resources/list", "prompts/list"):
             key = "resources" if method == "resources/list" else "prompts"
             reply(msg_id, {key: []})
         elif method == "ping":
             reply(msg_id, {})
         else:
-            reply(msg_id, error={"code": -32601, "message": f"Method not found: {method}"})
+            reply(
+                msg_id,
+                error={"code": -32601, "message": f"Method not found: {method}"},
+            )
     except Exception as e:
         if "msg_id" in locals():
             reply(msg_id, error={"code": -32000, "message": repr(e)})
         else:
-            print(json.dumps({"jsonrpc": "2.0", "error": {"code": -32700, "message": repr(e)}}), flush=True)
+            print(
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "error": {"code": -32700, "message": repr(e)},
+                    }
+                ),
+                flush=True,
+            )

@@ -12,7 +12,8 @@ mkdir -p "$PROFILE" "$HOME/.oracle"
 
 is_up() {
   timeout 2 python3 - "$PORT" <<'PY' >/dev/null 2>&1
-import json, sys
+import json
+import sys
 from urllib.request import urlopen
 
 port = int(sys.argv[1])
@@ -31,7 +32,9 @@ if is_up; then
 fi
 
 if ! command -v Xvfb >/dev/null 2>&1; then
-  echo "Xvfb is not installed. Install it with: sudo apt install -y xvfb xauth dbus-x11 x11-utils" >&2
+  echo \
+    "Xvfb is not installed. Install it with: sudo apt install -y xvfb xauth dbus-x11 x11-utils" \
+    >&2
   exit 1
 fi
 
@@ -41,7 +44,9 @@ if ! command -v xdpyinfo >/dev/null 2>&1; then
 fi
 
 if ! xvfb_up; then
-  setsid nohup Xvfb "$XVFB_DISPLAY" -screen 0 1440x1100x24 -ac >"$XVFB_LOG" 2>&1 < /dev/null &
+  setsid nohup Xvfb "$XVFB_DISPLAY" \
+    -screen 0 1440x1100x24 \
+    -ac >"$XVFB_LOG" 2>&1 < /dev/null &
   XVFB_PID=$!
 
   for _ in {1..50}; do
@@ -88,6 +93,8 @@ for _ in {1..100}; do
   sleep 0.2
 done
 
-echo "[oracle-wsl] Chrome DevTools did not become reachable at 127.0.0.1:$PORT" >&2
+echo \
+  "[oracle-wsl] Chrome DevTools did not become reachable at 127.0.0.1:$PORT" \
+  >&2
 tail -120 "$LOG" >&2 || true
 exit 1
